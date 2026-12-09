@@ -800,9 +800,35 @@ async def _get_face_config(voice_group_id: str) -> dict:
 FACE_CHUNKED = os.environ.get('FACE_CHUNKED', '').lower() in ('1', 'true', 'yes')
 
 
+async def _send_companions(ws, envelope: dict, bot_slug: str, avatar_id: str,
+                           text: str) -> None:
+    """Media that goes WITH the face video (e.g. clipmix's ransom-note card of the reply).
+
+    Asks the face renderer, which answers for every engine (an empty list for most), so
+    nothing here knows which engine makes what. Items arrive labelled (role, producer,
+    of; project-instar docs/REPLY_MEDIA.md section 3) and go out as an ordinary reply
+    carrying attachments and no text, which every interface already handles: the page
+    shows them under the bubble, Slack uploads them, Zoom links them.
+    """
+    face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            r = await client.post(f"{face_url}/companions",
+                                  json={'avatar_id': avatar_id, 'text': text})
+        items = (r.json() or {}).get('items') or [] if r.status_code == 200 else []
+    except Exception as e:                                       # noqa: BLE001
+        log.debug("companions_error", error=str(e), bot=bot_slug)
+        return
+    if items:
+        await send_response(ws, envelope, bot_slug, '', '', attachments=items)
+        log.info("companions_sent", bot=bot_slug,
+                 items=[f"{i.get('producer')}:{i.get('role')}" for i in items])
+
+
 async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: str,
                                  avatar_id: str, text: str = '',
-                                 guest: dict | None = None) -> None:
+                                 guest: dict | None = None,
+                                 companions: bool = False) -> None:
     """Decoupled talking-head avatar: render the turn's audio through the avatar and send
     'video' frame(s) carrying the lip-synced clip (with audio baked in).
     Fire-and-forget; any failure is swallowed so it never affects the chat.
@@ -873,6 +899,10 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
                 # how every successful single-clip render came to light up the Video
                 # lane red while the face played perfectly well underneath it.
                 rendered = True
+                # Only for a turn's reply: an extra reply frame mid-turn (the opener)
+                # would end the page's busy state while she is still working.
+                if companions and text:
+                    await _send_companions(ws, envelope, bot_slug, avatar_id, text)
                 return
 
             # Chunked: forward each clip the moment it lands rather than waiting for the
@@ -1718,7 +1748,7 @@ async def handle_message(envelope: dict, ws, bot_slug: str) -> None:
                     if audio_b64:
                         asyncio.create_task(
                             _render_and_send_video(ws, envelope, bot_slug, audio_b64,
-                                                   avatar_id, spoken)
+                                                   avatar_id, spoken, companions=True)
                         )
 
                 return
