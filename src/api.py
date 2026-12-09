@@ -359,14 +359,23 @@ def build_status_audio_envelope(original_envelope: dict, bot_slug: str,
 
 # slug -> voice_group_id ('' = none). Resolved once per slug; the profile's voice does not
 # change mid-conversation, and this is on the hot path of every turn.
-_voice_group_cache: dict[str, str] = {}
+# slug -> (voice_group_id, fetched_at). TTL'd and overwritten by every /process reply: it
+# was process-lifetime, so after Seven moved from the peter_griffin group to clipmix
+# (2026-12-09) her turn openers kept rendering Peter while her replies were clipmix.
+_voice_group_cache: dict[str, tuple[str, float]] = {}
+VOICE_GROUP_TTL = float(os.environ.get('VOICE_GROUP_TTL', '60'))
+
+
+def _remember_voice_group(bot_slug: str, vg: str) -> None:
+    _voice_group_cache[bot_slug] = (vg, time.time())
 
 
 async def _get_voice_group(bot_slug: str) -> str:
     """The profile's effective voice group, for narrating tool calls as they happen.
     The /process response also carries this, but only AFTER the turn — too late to narrate."""
-    if bot_slug in _voice_group_cache:
-        return _voice_group_cache[bot_slug]
+    hit = _voice_group_cache.get(bot_slug)
+    if hit and (time.time() - hit[1]) < VOICE_GROUP_TTL:
+        return hit[0]
     admin = os.environ.get('ADMIN_API_URL', 'http://gatekeeper:8090')
     vg = ''
     try:
@@ -376,7 +385,7 @@ async def _get_voice_group(bot_slug: str) -> str:
                 vg = str(r.json().get('voice_group_id') or '')
     except Exception as e:
         log.debug("voice_group_lookup_failed", slug=bot_slug, error=str(e))
-    _voice_group_cache[bot_slug] = vg
+    _remember_voice_group(bot_slug, vg)
     return vg
 
 
@@ -1636,6 +1645,7 @@ async def handle_message(envelope: dict, ws, bot_slug: str) -> None:
                     log.info("voice_suppressed_for_locale", bot=bot_slug, locale=turn_locale)
                     spoken = ''
                 voice_group_id = gk_data.get('voice_group_id', '')
+                _remember_voice_group(bot_slug, voice_group_id)
                 _note_page_session(bot_slug, envelope, voice_group_id=voice_group_id,
                                    gk_session_id=gk_data.get('session_id', ''))
 
