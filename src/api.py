@@ -255,6 +255,9 @@ def build_response_envelope(
     attachments: list[dict] = None,
     audio_base64: str = '',
     speaker: dict | None = None,
+    spoken_only: bool = False,
+    spoken_style: str = '',
+    voiced: bool = False,
 ) -> dict:
     """
     Build an outbound envelope to send back through the relay.
@@ -267,6 +270,18 @@ def build_response_envelope(
     payload = {'reply': response_text}
     if spoken:
         payload['spoken'] = spoken
+        # `reply` is only a copy of `spoken`: a client that shows what she said (the
+        # page's spoken sticker) hides the copy; text-only clients show `reply` as ever.
+        if spoken_only:
+            payload['spoken_only'] = True
+        # Audio or a face clip for `spoken` is coming (or is embedded). Without it there
+        # is nothing to play, and a client shows the text as text.
+        if voiced:
+            payload['voiced'] = True
+        # How to draw what she said ('board', or a style an engine provides). A name, not
+        # a renderer: a client that does not know it falls back to its default.
+        if spoken_style:
+            payload['spoken_style'] = spoken_style
     if attachments:
         payload['attachments'] = attachments
     if speaker:
@@ -442,7 +457,7 @@ async def _speaker_tag(envelope: dict, profile_slug: str, owner: bool) -> dict |
 
 def build_video_envelope(original_envelope: dict, bot_slug: str, video_base64: str,
                          turn_id: str = '', seq: int = 0, final: bool = True,
-                         guest: dict | None = None) -> dict:
+                         guest: dict | None = None, of: str = '') -> dict:
     """A talking-head video frame (MP4) routed back to the sender. Optional/additive —
     clients without a <VideoAvatar> ignore it. Arrives well after text (render latency).
 
@@ -465,9 +480,12 @@ def build_video_envelope(original_envelope: dict, bot_slug: str, video_base64: s
         # in its own tile beside her head and never in her head (relay chat-surface.ts
         # playGuestClip). A page without that code plays it in her head, which is wrong but
         # audible, and the line is labelled with the guest's name either way.
+        # `of: 'spoken'` marks the clip of the turn's reply, as opposed to a mid-turn
+        # opener: the page ties it to the reply's spoken sticker (docs/REPLY_MEDIA.md).
         'payload': json.dumps({'format': 'mp4', 'base64': video_base64,
                                'turn_id': turn_id, 'seq': seq, 'final': final,
-                               **({'guest': guest} if guest else {})}),
+                               **({'guest': guest} if guest else {}),
+                               **({'role': 'face', 'of': of} if of else {})}),
     }
 
 
@@ -893,7 +911,8 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
                     return
                 await ws.send(json.dumps(build_video_envelope(
                     envelope, bot_slug, base64.b64encode(resp.content).decode(),
-                    turn_id=turn_id, seq=0, final=True, guest=guest)))
+                    turn_id=turn_id, seq=0, final=True, guest=guest,
+                    of='spoken' if companions else '')))
                 log.info("video_frame_sent", bytes=len(resp.content), bot=bot_slug)
                 # The clip is out. Say so, or `finally` reports the default — which is
                 # how every successful single-clip render came to light up the Video
@@ -932,7 +951,8 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
                     await ws.send(json.dumps(build_video_envelope(
                         envelope, bot_slug, chunk['base64'],
                         turn_id=turn_id, seq=chunk.get('seq', sent),
-                        final=bool(chunk.get('final')), guest=guest)))
+                        final=bool(chunk.get('final')), guest=guest,
+                        of='spoken' if companions else '')))
                     sent += 1
                     log.info("video_frame_sent", bot=bot_slug, seq=chunk.get('seq'),
                              final=bool(chunk.get('final')), frames=chunk.get('frames'),
@@ -1710,10 +1730,16 @@ async def handle_message(envelope: dict, ws, bot_slug: str) -> None:
                 # 2026-08-17. Avatar on: send text, then synthesise. Avatar off: the envelope
                 # genuinely needs the audio, so the original order stands.
                 audio_b64 = ''
+                spoken_only = bool(spoken) and bool(
+                    gk_data.get('response_is_spoken')
+                    or gk_data['response'].strip() == spoken.strip())
+                spoken_style = str(face_cfg.get('spoken_style') or '')
                 if face_on:
                     await send_response(
                         ws, envelope, bot_slug, gk_data['response'], spoken,
                         attachments=text_attachments or None, audio_base64='',
+                        spoken_only=spoken_only, spoken_style=spoken_style,
+                        voiced=bool(spoken and voice_group_id),
                     )
                     if spoken and voice_group_id:
                         await _send_media_status(ws, envelope, bot_slug, 'audio', 'start')
@@ -1729,6 +1755,8 @@ async def handle_message(envelope: dict, ws, bot_slug: str) -> None:
                     await send_response(
                         ws, envelope, bot_slug, gk_data['response'], spoken,
                         attachments=text_attachments or None, audio_base64=embed_audio,
+                        spoken_only=spoken_only, spoken_style=spoken_style,
+                        voiced=bool(embed_audio),
                     )
                     if embed_audio:
                         await _send_audio_frame(ws, envelope, bot_slug, embed_audio)
@@ -1847,6 +1875,7 @@ async def _send_audio_frame(ws, original_envelope: dict, bot_slug: str, audio_b6
                 'audio_base64': audio_b64,
                 'format': 'mp3',
                 'mime_type': 'audio/mpeg',
+                'role': 'voice', 'of': 'spoken',
             }),
         }
         await ws.send(json.dumps(audio_envelope))
@@ -1983,7 +2012,7 @@ def _live_host_ws():
         return None
 
 
-async def send_response(ws, original_envelope: dict, bot_slug: str, text: str, spoken: str = '', attachments: list[dict] = None, audio_base64: str = '', speaker: dict | None = None) -> None:
+async def send_response(ws, original_envelope: dict, bot_slug: str, text: str, spoken: str = '', attachments: list[dict] = None, audio_base64: str = '', speaker: dict | None = None, spoken_only: bool = False, spoken_style: str = '', voiced: bool = False) -> None:
     """Wrap text in an envelope and send it back through the relay WebSocket.
 
     Sends on the LIVE socket, not the one the message arrived on.
@@ -2014,6 +2043,7 @@ async def send_response(ws, original_envelope: dict, bot_slug: str, text: str, s
     response_envelope = build_response_envelope(
         original_envelope, bot_slug, text, spoken,
         attachments=attachments, audio_base64=audio_base64, speaker=speaker,
+        spoken_only=spoken_only, spoken_style=spoken_style, voiced=voiced,
     )
     payload = json.dumps(response_envelope)
 
