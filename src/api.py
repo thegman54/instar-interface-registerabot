@@ -798,7 +798,9 @@ _load_face_cache()
 
 
 async def _get_face_config(voice_group_id: str) -> dict:
-    """Fetch {face_enabled, face_avatar_id} for a voice group (empty on any failure)."""
+    """Fetch {face_enabled, face_avatar_id, spoken_style} for a voice group (empty on any
+    failure). Read every turn, so a style picked in the voice group panel applies to her
+    next reply."""
     admin = os.environ.get('ADMIN_API_URL', 'http://gatekeeper:8090')
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
@@ -819,7 +821,7 @@ FACE_CHUNKED = os.environ.get('FACE_CHUNKED', '').lower() in ('1', 'true', 'yes'
 
 
 async def _send_companions(ws, envelope: dict, bot_slug: str, avatar_id: str,
-                           text: str) -> None:
+                           text: str, style: str = '') -> None:
     """Media that goes WITH the face video (e.g. clipmix's ransom-note card of the reply).
 
     Asks the face renderer, which answers for every engine (an empty list for most), so
@@ -828,11 +830,15 @@ async def _send_companions(ws, envelope: dict, bot_slug: str, avatar_id: str,
     carrying attachments and no text, which every interface already handles: the page
     shows them under the bubble, Slack uploads them, Zoom links them.
     """
+    # 'board' is drawn by the page from the words alone: a picture would only be dropped.
+    if style == 'board':
+        return
     face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             r = await client.post(f"{face_url}/companions",
-                                  json={'avatar_id': avatar_id, 'text': text})
+                                  json={'avatar_id': avatar_id, 'text': text,
+                                        **({'style': style} if style else {})})
         items = (r.json() or {}).get('items') or [] if r.status_code == 200 else []
     except Exception as e:                                       # noqa: BLE001
         log.debug("companions_error", error=str(e), bot=bot_slug)
@@ -846,7 +852,7 @@ async def _send_companions(ws, envelope: dict, bot_slug: str, avatar_id: str,
 async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: str,
                                  avatar_id: str, text: str = '',
                                  guest: dict | None = None,
-                                 companions: bool = False) -> None:
+                                 companions: bool = False, spoken_style: str = '') -> None:
     """Decoupled talking-head avatar: render the turn's audio through the avatar and send
     'video' frame(s) carrying the lip-synced clip (with audio baked in).
     Fire-and-forget; any failure is swallowed so it never affects the chat.
@@ -921,7 +927,8 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
                 # Only for a turn's reply: an extra reply frame mid-turn (the opener)
                 # would end the page's busy state while she is still working.
                 if companions and text:
-                    await _send_companions(ws, envelope, bot_slug, avatar_id, text)
+                    await _send_companions(ws, envelope, bot_slug, avatar_id, text,
+                                           style=spoken_style)
                 return
 
             # Chunked: forward each clip the moment it lands rather than waiting for the
@@ -1776,7 +1783,8 @@ async def handle_message(envelope: dict, ws, bot_slug: str) -> None:
                     if audio_b64:
                         asyncio.create_task(
                             _render_and_send_video(ws, envelope, bot_slug, audio_b64,
-                                                   avatar_id, spoken, companions=True)
+                                                   avatar_id, spoken, companions=True,
+                                                   spoken_style=spoken_style)
                         )
 
                 return
