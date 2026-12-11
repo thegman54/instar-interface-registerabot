@@ -457,7 +457,8 @@ async def _speaker_tag(envelope: dict, profile_slug: str, owner: bool) -> dict |
 
 def build_video_envelope(original_envelope: dict, bot_slug: str, video_base64: str,
                          turn_id: str = '', seq: int = 0, final: bool = True,
-                         guest: dict | None = None, of: str = '') -> dict:
+                         guest: dict | None = None, of: str = '',
+                         words: list | None = None) -> dict:
     """A talking-head video frame (MP4) routed back to the sender. Optional/additive —
     clients without a <VideoAvatar> ignore it. Arrives well after text (render latency).
 
@@ -485,7 +486,10 @@ def build_video_envelope(original_envelope: dict, bot_slug: str, video_base64: s
         'payload': json.dumps({'format': 'mp4', 'base64': video_base64,
                                'turn_id': turn_id, 'seq': seq, 'final': final,
                                **({'guest': guest} if guest else {}),
-                               **({'role': 'face', 'of': of} if of else {})}),
+                               **({'role': 'face', 'of': of} if of else {}),
+                               # [t0, t1] per spoken word, when the clip's sound is
+                               # the aligned speech (see _align_words).
+                               **({'words': words} if words else {})}),
     }
 
 
@@ -820,6 +824,51 @@ async def _get_face_config(voice_group_id: str) -> dict:
 FACE_CHUNKED = os.environ.get('FACE_CHUNKED', '').lower() in ('1', 'true', 'yes')
 
 
+async def _align_words(audio_b64: str, text: str) -> list | None:
+    """[t0, t1] per whitespace word of `text` in the speech, or None.
+
+    Forced alignment in the voice service (gatekeeper /api/tts/align), for the page's
+    spoken sticker, which lights each word as she says it. Without it the page
+    estimates from the clip's length, which drifts on a long reply. Never raises."""
+    admin = os.environ.get('ADMIN_API_URL', 'http://gatekeeper:8090')
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.post(f"{admin}/api/tts/align",
+                                  json={'audio_base64': audio_b64, 'text': text})
+        if r.status_code == 200:
+            words = r.json().get('words')
+            if isinstance(words, list) and len(words) == len(text.split()):
+                return words
+        log.debug("align_unavailable", status=r.status_code)
+    except Exception as e:                                       # noqa: BLE001
+        log.debug("align_error", error=str(e))
+    return None
+
+
+# avatar id -> (mode, fetched at). The engine belongs to the avatar, so it is cached.
+_avatar_modes: dict[str, tuple[str, float]] = {}
+
+
+async def _avatar_plays_speech(avatar_id: str) -> bool:
+    """Whether this avatar's clip carries the TTS speech itself. A remote engine
+    (clipmix) is driven by the TEXT and its sound is something else entirely, so the
+    speech's word times would be wrong for it; it sends its own with its caption."""
+    hit = _avatar_modes.get(avatar_id)
+    if not hit or time.time() - hit[1] > 300:
+        face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.get(f"{face_url}/avatars")
+            modes = {a.get('id'): a.get('mode') or '' for a in r.json()} if r.status_code == 200 else {}
+        except Exception:                                        # noqa: BLE001
+            modes = {}
+        now = time.time()
+        for k, v in modes.items():
+            _avatar_modes[k] = (v, now)
+        hit = _avatar_modes.get(avatar_id, ('', now))
+    return hit[0] != 'remote'
+
+
 async def _send_companions(ws, envelope: dict, bot_slug: str, avatar_id: str,
                            text: str, style: str = '') -> None:
     """Media that goes WITH the face video (e.g. clipmix's ransom-note card of the reply).
@@ -868,6 +917,10 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
     admin_url = os.environ.get('ADMIN_API_URL', 'http://gatekeeper:8090')
     turn_id = f"{envelope.get('session_id', '')}:{int(time.time() * 1000)}"
     wav = base64.b64decode(audio_b64)
+    # The reply's word times, worked out while the face renders.
+    align_task = None
+    if companions and text and await _avatar_plays_speech(avatar_id):
+        align_task = asyncio.create_task(_align_words(audio_b64, text))
     await _send_media_status(ws, envelope, bot_slug, 'video', 'start')
     rendered, why_not = False, 'the renderer returned no frames'
     try:
@@ -915,10 +968,16 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
                                 body=resp.text[:200], bot=bot_slug)
                     why_not = f"the renderer answered {resp.status_code}"
                     return
+                words = None
+                if align_task is not None:
+                    try:
+                        words = await asyncio.wait_for(align_task, timeout=5.0)
+                    except Exception:                            # noqa: BLE001
+                        words = None
                 await ws.send(json.dumps(build_video_envelope(
                     envelope, bot_slug, base64.b64encode(resp.content).decode(),
                     turn_id=turn_id, seq=0, final=True, guest=guest,
-                    of='spoken' if companions else '')))
+                    of='spoken' if companions else '', words=words)))
                 log.info("video_frame_sent", bytes=len(resp.content), bot=bot_slug)
                 # The clip is out. Say so, or `finally` reports the default — which is
                 # how every successful single-clip render came to light up the Video
@@ -1766,7 +1825,10 @@ async def handle_message(envelope: dict, ws, bot_slug: str) -> None:
                         voiced=bool(embed_audio),
                     )
                     if embed_audio:
-                        await _send_audio_frame(ws, envelope, bot_slug, embed_audio)
+                        # The voice is already playing from the reply; its word times
+                        # follow on this frame a moment later.
+                        words = await _align_words(embed_audio, spoken)
+                        await _send_audio_frame(ws, envelope, bot_slug, embed_audio, words=words)
 
                 # Talking-head avatar (face_enabled). Send the idle loop first (browser
                 # loops it while she "thinks"), then the talking clip when it renders — both
@@ -1868,7 +1930,8 @@ async def _generate_tts(spoken: str, voice_group_id: str) -> str:
         return ''
 
 
-async def _send_audio_frame(ws, original_envelope: dict, bot_slug: str, audio_b64: str) -> None:
+async def _send_audio_frame(ws, original_envelope: dict, bot_slug: str, audio_b64: str,
+                            words: list | None = None) -> None:
     """Send audio as a separate WS frame — for persistent WS clients (the website)."""
     try:
         audio_envelope = {
@@ -1884,6 +1947,7 @@ async def _send_audio_frame(ws, original_envelope: dict, bot_slug: str, audio_b6
                 'format': 'mp3',
                 'mime_type': 'audio/mpeg',
                 'role': 'voice', 'of': 'spoken',
+                **({'words': words} if words else {}),
             }),
         }
         await ws.send(json.dumps(audio_envelope))
