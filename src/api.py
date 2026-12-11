@@ -845,28 +845,35 @@ async def _align_words(audio_b64: str, text: str) -> list | None:
     return None
 
 
-# avatar id -> (mode, fetched at). The engine belongs to the avatar, so it is cached.
-_avatar_modes: dict[str, tuple[str, float]] = {}
+# avatar id -> (mode, speech start in s, fetched at). The engine belongs to the avatar,
+# so it is cached.
+_avatar_modes: dict[str, tuple[str, float, float]] = {}
+
+
+async def _avatar_meta(avatar_id: str) -> tuple[str, float]:
+    """(mode, speech_start) from the renderer's avatar list, cached for 5 minutes."""
+    hit = _avatar_modes.get(avatar_id)
+    if not hit or time.time() - hit[2] > 300:
+        face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.get(f"{face_url}/avatars")
+            rows = r.json() if r.status_code == 200 else []
+        except Exception:                                        # noqa: BLE001
+            rows = []
+        now = time.time()
+        for a in rows:
+            _avatar_modes[a.get('id')] = (a.get('mode') or '',
+                                          float(a.get('speech_start') or 0.0), now)
+        hit = _avatar_modes.get(avatar_id, ('', 0.0, now))
+    return hit[0], hit[1]
 
 
 async def _avatar_plays_speech(avatar_id: str) -> bool:
     """Whether this avatar's clip carries the TTS speech itself. A remote engine
     (clipmix) is driven by the TEXT and its sound is something else entirely, so the
     speech's word times would be wrong for it; it sends its own with its caption."""
-    hit = _avatar_modes.get(avatar_id)
-    if not hit or time.time() - hit[1] > 300:
-        face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                r = await client.get(f"{face_url}/avatars")
-            modes = {a.get('id'): a.get('mode') or '' for a in r.json()} if r.status_code == 200 else {}
-        except Exception:                                        # noqa: BLE001
-            modes = {}
-        now = time.time()
-        for k, v in modes.items():
-            _avatar_modes[k] = (v, now)
-        hit = _avatar_modes.get(avatar_id, ('', now))
-    return hit[0] != 'remote'
+    return (await _avatar_meta(avatar_id))[0] != 'remote'
 
 
 async def _send_companions(ws, envelope: dict, bot_slug: str, avatar_id: str,
@@ -974,6 +981,12 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
                         words = await asyncio.wait_for(align_task, timeout=5.0)
                     except Exception:                            # noqa: BLE001
                         words = None
+                # The clip may not start with her voice (a swarm face assembles first):
+                # word times are on the speech, so move them onto the clip.
+                if words:
+                    lead = (await _avatar_meta(avatar_id))[1]
+                    if lead:
+                        words = [[round(a + lead, 3), round(b + lead, 3)] for a, b in words]
                 await ws.send(json.dumps(build_video_envelope(
                     envelope, bot_slug, base64.b64encode(resp.content).decode(),
                     turn_id=turn_id, seq=0, final=True, guest=guest,
