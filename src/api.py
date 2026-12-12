@@ -655,6 +655,8 @@ async def _send_cue_clips(ws, envelope: dict, bot_slug: str,
     of a brand-new voice therefore gets no cues, which is correct: better nothing than a
     clip that arrives late and plays over her answer.
     """
+    if await _swarm_live(avatar_id):
+        return                   # a drawn face plays no clips
     try:
         session = envelope.get('session_id', '')
         last = _cues_sent.get((session, voice_group_id, avatar_id))
@@ -731,6 +733,9 @@ async def _send_idle_frame(ws, envelope: dict, bot_slug: str, avatar_id: str) ->
     them between turns. First fetch triggers a one-time render on the face-renderer."""
     import base64
     face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
+    if await _swarm_live(avatar_id):
+        await _send_swarm_model(ws, envelope, bot_slug, avatar_id)
+        return
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             variants = await _idle_variants(client, face_url, avatar_id)
@@ -869,6 +874,88 @@ async def _avatar_meta(avatar_id: str) -> tuple[str, float]:
     return hit[0], hit[1]
 
 
+# A swarm face is drawn by the page itself (float-renderer swarm.py, SwarmFace in the chat
+# page): the page gets the face once and, per reply, the mouth timeline on the voice frame,
+# instead of a clip that took seconds of CPU to render. SWARM_LIVE=0 goes back to clips.
+SWARM_LIVE = os.environ.get('SWARM_LIVE', '1').lower() not in ('0', 'false', 'no')
+_swarm_models: dict = {}       # avatar id -> (payload json, fetched at)
+
+
+async def _swarm_live(avatar_id: str) -> bool:
+    return SWARM_LIVE and bool(avatar_id) and (await _avatar_meta(avatar_id))[0] == 'swarm'
+
+
+def _frame(envelope: dict, bot_slug: str, kind: str, payload: str) -> str:
+    return json.dumps({
+        'v': 1, 'type': kind,
+        'session_id': envelope.get('session_id', ''),
+        'timestamp': int(time.time() * 1000),
+        'from': {'kind': 'bot', 'slug': bot_slug},
+        'to': envelope.get('from', {}),
+        'encrypted': False,
+        'payload': payload,
+    })
+
+
+async def _send_swarm_model(ws, envelope: dict, bot_slug: str, avatar_id: str) -> None:
+    """The face, for the page to draw (~280 KB, in place of the idle clip it replaces).
+    The page keeps it by version, so a repeat costs bandwidth and nothing else."""
+    face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
+    try:
+        hit = _swarm_models.get(avatar_id)
+        if not hit or time.time() - hit[1] > IDLE_CACHE_TTL:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                r = await client.get(f"{face_url}/avatars/{avatar_id}/swarm-model")
+            if r.status_code != 200:
+                log.warning("swarm_model_failed", status=r.status_code, avatar=avatar_id,
+                            bot=bot_slug)
+                if not hit:
+                    return
+            else:
+                hit = (json.dumps({'avatar': avatar_id, 'model': r.json()}), time.time())
+                _swarm_models[avatar_id] = hit
+        await ws.send(_frame(envelope, bot_slug, 'swarm_model', hit[0]))
+    except Exception as e:                                       # noqa: BLE001
+        log.warning("swarm_model_error", error=str(e), bot=bot_slug)
+
+
+async def _send_swarm_speech(ws, envelope: dict, bot_slug: str, audio_b64: str,
+                             avatar_id: str, text: str, companions: bool,
+                             spoken_style: str) -> bool:
+    """Her voice plus the mouth timeline, for a page that draws the swarm. No render: the
+    timeline is the word alignment and a viseme table, a fraction of a second. False when
+    the timeline could not be had, so the caller falls back to rendering a clip."""
+    import base64
+    face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
+    t0 = time.time()
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            r = await client.post(f"{face_url}/swarm/timeline",
+                                  files={'audio': ('speech.wav', base64.b64decode(audio_b64),
+                                                   'audio/wav')},
+                                  data={'avatar_id': avatar_id, 'text': text or ''})
+        if r.status_code != 200:
+            log.warning("swarm_timeline_failed", status=r.status_code, bot=bot_slug)
+            return False
+        tl = r.json()
+    except Exception as e:                                       # noqa: BLE001
+        log.warning("swarm_timeline_error", error=str(e), bot=bot_slug)
+        return False
+    # The voice frame carries the words for the spoken sticker as well: the timeline's
+    # alignment is the same aligner on the same audio, so the sticker needs no second one.
+    words = tl.get('words') if companions else None
+    await _send_audio_frame(ws, envelope, bot_slug, audio_b64, words=words,
+                            extra={'swarm': {'fps': tl.get('fps', 30),
+                                             'shapes': tl.get('shapes', ''),
+                                             'avatar': avatar_id}},
+                            of='spoken' if companions else '')
+    log.info("swarm_speech_sent", bot=bot_slug, secs=round(time.time() - t0, 2),
+             speech=tl.get('duration'), aligned=tl.get('aligned'))
+    if companions and text:
+        await _send_companions(ws, envelope, bot_slug, avatar_id, text, style=spoken_style)
+    return True
+
+
 async def _avatar_plays_speech(avatar_id: str) -> bool:
     """Whether this avatar's clip carries the TTS speech itself. A remote engine
     (clipmix) is driven by the TEXT and its sound is something else entirely, so the
@@ -920,6 +1007,14 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
     it, so Peter rendered a rest pose on every single turn while every other part
     of the chain was correct."""
     import base64
+    if guest is None and await _swarm_live(avatar_id):
+        await _send_media_status(ws, envelope, bot_slug, 'video', 'start')
+        ok = await _send_swarm_speech(ws, envelope, bot_slug, audio_b64, avatar_id, text,
+                                      companions, spoken_style)
+        await _send_media_status(ws, envelope, bot_slug, 'video', 'done' if ok else 'failed',
+                                 **({} if ok else {'reason': 'no mouth timeline'}))
+        if ok:
+            return
     face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
     admin_url = os.environ.get('ADMIN_API_URL', 'http://gatekeeper:8090')
     turn_id = f"{envelope.get('session_id', '')}:{int(time.time() * 1000)}"
@@ -1944,7 +2039,8 @@ async def _generate_tts(spoken: str, voice_group_id: str) -> str:
 
 
 async def _send_audio_frame(ws, original_envelope: dict, bot_slug: str, audio_b64: str,
-                            words: list | None = None) -> None:
+                            words: list | None = None, extra: dict | None = None,
+                            of: str = 'spoken') -> None:
     """Send audio as a separate WS frame — for persistent WS clients (the website)."""
     try:
         audio_envelope = {
@@ -1959,8 +2055,9 @@ async def _send_audio_frame(ws, original_envelope: dict, bot_slug: str, audio_b6
                 'audio_base64': audio_b64,
                 'format': 'mp3',
                 'mime_type': 'audio/mpeg',
-                'role': 'voice', 'of': 'spoken',
+                'role': 'voice', **({'of': of} if of else {}),
                 **({'words': words} if words else {}),
+                **(extra or {}),
             }),
         }
         await ws.send(json.dumps(audio_envelope))
