@@ -1102,7 +1102,9 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
                     lead = (await _avatar_meta(avatar_id))[1]
                     if lead:
                         words = [[round(a + lead, 3), round(b + lead, 3)] for a, b in words]
-                dots = (not guest and companions and await _dot_face(avatar_id))
+                # Replies AND mid-turn openers: on a dot face every clip forms out of the
+                # swarm. Guests never do; they play in their own circle.
+                dots = (not guest and await _dot_face(avatar_id))
                 await ws.send(json.dumps(build_video_envelope(
                     envelope, bot_slug, base64.b64encode(resp.content).decode(),
                     turn_id=turn_id, seq=0, final=True, guest=guest,
