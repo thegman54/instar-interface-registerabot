@@ -458,7 +458,7 @@ async def _speaker_tag(envelope: dict, profile_slug: str, owner: bool) -> dict |
 def build_video_envelope(original_envelope: dict, bot_slug: str, video_base64: str,
                          turn_id: str = '', seq: int = 0, final: bool = True,
                          guest: dict | None = None, of: str = '',
-                         words: list | None = None) -> dict:
+                         words: list | None = None, transition: str = '') -> dict:
     """A talking-head video frame (MP4) routed back to the sender. Optional/additive —
     clients without a <VideoAvatar> ignore it. Arrives well after text (render latency).
 
@@ -489,7 +489,10 @@ def build_video_envelope(original_envelope: dict, bot_slug: str, video_base64: s
                                **({'role': 'face', 'of': of} if of else {}),
                                # [t0, t1] per spoken word, when the clip's sound is
                                # the aligned speech (see _align_words).
-                               **({'words': words} if words else {})}),
+                               **({'words': words} if words else {}),
+                               # 'dots': the page forms this clip out of its resting noise
+                               # (relay chat-surface.ts dotForm). Only on a dot face.
+                               **({'transition': transition} if transition else {})}),
     }
 
 
@@ -543,7 +546,7 @@ async def _send_media_status(ws, envelope: dict, bot_slug: str, stage: str, stat
 
 
 def build_idle_envelope(original_envelope: dict, bot_slug: str, video_base64: str,
-                        variant: int = None, count: int = None) -> dict:
+                        variant: int = None, count: int = None, noise: bool = False) -> dict:
     """A looping mouth-closed idle clip for the avatar circle (browser loops it between
     turns so she's always present). Optional/additive; clients ignore unknown types.
 
@@ -553,6 +556,9 @@ def build_idle_envelope(original_envelope: dict, bot_slug: str, video_base64: st
     renderer that has only one loop still works.
     """
     payload = {'format': 'mp4', 'base64': video_base64}
+    # A dot face rests as noise: the page keeps this clip only for her colours.
+    if noise:
+        payload['noise'] = True
     if variant is not None:
         payload['variant'] = variant
         payload['count'] = count
@@ -736,9 +742,13 @@ async def _send_idle_frame(ws, envelope: dict, bot_slug: str, avatar_id: str) ->
     if await _swarm_live(avatar_id):
         await _send_swarm_model(ws, envelope, bot_slug, avatar_id)
         return
+    noise = await _dot_face(avatar_id)
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             variants = await _idle_variants(client, face_url, avatar_id)
+            # Noise needs one frame of her for its colours, not the whole playlist.
+            if noise:
+                variants = variants[:1]
             single = len(variants) < 2
             for v in variants:
                 key = (avatar_id, v)
@@ -760,8 +770,8 @@ async def _send_idle_frame(ws, envelope: dict, bot_slug: str, avatar_id: str) ->
                         _idle_b64_cache[key] = (b64, time.time())
                 await ws.send(json.dumps(build_idle_envelope(
                     envelope, bot_slug, b64,
-                    variant=None if single else v,
-                    count=None if single else len(variants))))
+                    variant=None if single or noise else v,
+                    count=None if single or noise else len(variants), noise=noise)))
     except Exception as e:
         log.warning("idle_frame_error", error=str(e), bot=bot_slug)
 
@@ -879,6 +889,16 @@ async def _avatar_meta(avatar_id: str) -> tuple[str, float]:
 # instead of a clip that took seconds of CPU to render. SWARM_LIVE=0 goes back to clips.
 SWARM_LIVE = os.environ.get('SWARM_LIVE', '1').lower() not in ('0', 'false', 'no')
 _swarm_models: dict = {}       # avatar id -> (payload json, fetched at)
+
+
+# DOT FACES. A cartoon (sprite) face rests as noise on the page and each reply forms out of
+# it, then breaks back into it (relay chat-surface.ts dotRest/dotForm). Photo faces keep
+# their idle video. DOT_FACE=0 turns it off everywhere.
+DOT_FACE = os.environ.get('DOT_FACE', '1').lower() not in ('0', 'false', 'no')
+
+
+async def _dot_face(avatar_id: str) -> bool:
+    return DOT_FACE and bool(avatar_id) and (await _avatar_meta(avatar_id))[0] == 'sprite'
 
 
 async def _swarm_live(avatar_id: str) -> bool:
@@ -1082,10 +1102,12 @@ async def _render_and_send_video(ws, envelope: dict, bot_slug: str, audio_b64: s
                     lead = (await _avatar_meta(avatar_id))[1]
                     if lead:
                         words = [[round(a + lead, 3), round(b + lead, 3)] for a, b in words]
+                dots = (not guest and companions and await _dot_face(avatar_id))
                 await ws.send(json.dumps(build_video_envelope(
                     envelope, bot_slug, base64.b64encode(resp.content).decode(),
                     turn_id=turn_id, seq=0, final=True, guest=guest,
-                    of='spoken' if companions else '', words=words)))
+                    of='spoken' if companions else '', words=words,
+                    transition='dots' if dots else '')))
                 log.info("video_frame_sent", bytes=len(resp.content), bot=bot_slug)
                 # The clip is out. Say so, or `finally` reports the default — which is
                 # how every successful single-clip render came to light up the Video
