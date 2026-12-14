@@ -2151,6 +2151,13 @@ async def push_to_page(bot_slug: str, text: str, spoken: str = '',
         # voice), not the profile's "Peter Griffin" (2026-11-18, Alex heard himself).
         voice_group_id = sender_voice or (await _get_voice_group(sender)) or voice_group_id
         label = sender_name or sender
+        # A sender whose own face is a SWARM brings it along even when the caller named no
+        # face: the page draws it from a model and a mouth timeline, so it costs nothing to
+        # render. A clip face is still only used when asked for, because that is a render.
+        if not sender_face and voice_group_id:
+            fc = await _get_face_config(voice_group_id)
+            if fc.get('face_enabled') and await _swarm_live(fc.get('face_avatar_id') or ''):
+                sender_face = fc['face_avatar_id']
         face_on = bool(sender_face)
         face_cfg = {'face_avatar_id': sender_face} if sender_face else {}
         guest = {'slug': sender, 'name': label} if sender_face else None
@@ -2164,7 +2171,10 @@ async def push_to_page(bot_slug: str, text: str, spoken: str = '',
     await send_response(ws, envelope, bot_slug, text, spoken,
                         audio_base64='' if face_on else audio_b64, speaker=speaker)
     if audio_b64:
-        if face_on:
+        if face_on and guest and await _swarm_live(face_cfg['face_avatar_id']):
+            asyncio.create_task(_send_guest_swarm(
+                ws, envelope, bot_slug, audio_b64, face_cfg['face_avatar_id'], spoken, guest))
+        elif face_on:
             asyncio.create_task(_render_and_send_video(
                 ws, envelope, bot_slug, audio_b64, face_cfg['face_avatar_id'], spoken,
                 guest=guest))
@@ -2183,6 +2193,56 @@ async def push_to_page(bot_slug: str, text: str, spoken: str = '',
     return {'delivered': True, 'session_id': envelope.get('session_id', ''),
             'spoken': bool(audio_b64), 'from': sender or bot_slug,
             'page_seen_s_ago': int(time.time() - s.get('at', 0))}
+
+
+# page session id -> guest swarm faces already sent to it. A model is ~280 KB and the page
+# keeps it, so it goes once per page session, not with every line.
+_guest_models_sent: dict[str, set] = {}
+
+
+async def _send_guest_swarm(ws, envelope: dict, bot_slug: str, audio_b64: str,
+                            avatar_id: str, text: str, guest: dict) -> None:
+    """Another profile speaking on this page with its own swarm face, drawn by the page in the
+    guest circle (relay chat-surface.ts guestVoice). The face model and the voice frame are
+    both marked `guest`, so the page never puts them on the page bot's own head. Falls back
+    to the guest's voice alone when there is no mouth timeline."""
+    import base64
+    face_url = os.environ.get('FACE_RENDERER_URL', 'http://instar-face-renderer:8088')
+    sid = envelope.get('session_id', '')
+    sent = _guest_models_sent.setdefault(sid, set())
+    try:
+        if avatar_id not in sent:
+            hit = _swarm_models.get(avatar_id)
+            if not hit or time.time() - hit[1] > IDLE_CACHE_TTL:
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    r = await client.get(f"{face_url}/avatars/{avatar_id}/swarm-model")
+                if r.status_code == 200:
+                    hit = (json.dumps({'avatar': avatar_id, 'model': r.json()}), time.time())
+                    _swarm_models[avatar_id] = hit
+            if hit:
+                payload = json.loads(hit[0])
+                payload['guest'] = guest
+                await ws.send(_frame(envelope, bot_slug, 'swarm_model', json.dumps(payload)))
+                sent.add(avatar_id)
+        tl = {}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            r = await client.post(f"{face_url}/swarm/timeline",
+                                  files={'audio': ('speech.wav', base64.b64decode(audio_b64),
+                                                   'audio/wav')},
+                                  data={'avatar_id': avatar_id, 'text': text or ''})
+            if r.status_code == 200:
+                tl = r.json()
+    except Exception as e:                                       # noqa: BLE001
+        log.warning("guest_swarm_error", error=str(e), bot=bot_slug, guest=guest.get('slug'))
+        tl = {}
+    extra = {'guest': guest}
+    if tl.get('shapes'):
+        extra['swarm'] = {'fps': tl.get('fps', 30), 'shapes': tl['shapes'], 'avatar': avatar_id}
+    # of='' keeps it out of the page's spoken sticker and out of the relay's page log, which
+    # would otherwise keep a guest's voice as the page bot's own.
+    await _send_audio_frame(ws, envelope, bot_slug, audio_b64, extra=extra, of='')
+    log.info("guest_swarm_sent", bot=bot_slug, guest=guest.get('slug'),
+             face=bool(extra.get('swarm')))
 
 
 def _live_host_ws():
