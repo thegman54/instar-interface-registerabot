@@ -13,9 +13,14 @@ image blocks, paging and the 'why' contract all behave exactly as for a bot. Thi
 translates: one relay request in, one MCP call out.
 
 WHICH PROFILE RUNS IS CONFIGURED, NEVER INFERRED. MCP_SLUG_PROFILES maps a relay slug to a
-profile ("seven=chatgpt"). A slug that is not listed is refused, so a service authorized to
-talk to a bot for chat cannot also reach tools through it. The profile is deliberately not
-the bot's own: ChatGPT gets a house-only belt, not Seven's, which can drive the Mac.
+profile ("seven=chatgpt"). A slug that is not listed is refused. The profile is deliberately
+not the bot's own: ChatGPT gets a house-only belt, not Seven's, which can drive the Mac.
+
+WHICH SERVICE MAY CALL IS THE SECOND HALF. The relay lets any service authorized for a bot
+reach /mcp/<slug>, and Seven's Slack adapter is one (verified 2026-12-26: its key listed and
+ran the house tools). "seven=chatgpt@svc-a+svc-b" admits only those service slugs, which the
+relay sets on the envelope from the key it validated, so a caller cannot claim one. With no
+@ list any authorized service is admitted, and every answer logs the service that asked.
 
 THE SERVER IS STATELESS PER REQUEST. The relay mints a fresh session_id for every JSON-RPC
 call (parallel calls would collide otherwise), so there is no client session to keep: each
@@ -43,13 +48,17 @@ PROTOCOL_VERSION = "2025-06-18"
 _tokens: dict[str, tuple[str | None, float]] = {}
 
 
-def slug_profiles() -> dict[str, str]:
-    """MCP_SLUG_PROFILES="seven=chatgpt,lois=house_lois" as {slug: profile}."""
+def slug_profiles() -> dict[str, tuple[str, set[str]]]:
+    """MCP_SLUG_PROFILES="seven=chatgpt@svc-a+svc-b,lois=x" as {slug: (profile, services)}.
+
+    An empty service set admits any service the relay has authorized for the slug."""
     out = {}
     for part in os.environ.get("MCP_SLUG_PROFILES", "").split(","):
-        slug, _, profile = part.partition("=")
+        slug, _, rest = part.partition("=")
+        profile, _, services = rest.partition("@")
         if slug.strip() and profile.strip():
-            out[slug.strip()] = profile.strip()
+            out[slug.strip()] = (profile.strip(),
+                                 {x.strip() for x in services.split("+") if x.strip()})
     return out
 
 
@@ -143,7 +152,14 @@ async def _answer(profile: str, req: dict) -> dict | None:
 
 async def handle(envelope: dict, ws, slug: str) -> None:
     """Answer one mcp_request on the socket it came in on. Never raises."""
-    profile = slug_profiles().get(slug)
+    frm = envelope.get("from") or {}
+    service = frm.get("slug")
+    profile, services = slug_profiles().get(slug, (None, set()))
+    refused = None
+    if not profile:
+        refused = f"this host does not serve MCP for {slug}"
+    elif services and service not in services:
+        refused = f"service {service} may not call tools on {slug}"
     payload = envelope.get("payload")
     if isinstance(payload, str):
         try:
@@ -155,9 +171,8 @@ async def handle(envelope: dict, ws, slug: str) -> None:
     async def one(req):
         if not isinstance(req, dict):
             return _rpc_error(None, -32600, "invalid request")
-        if not profile:
-            return _rpc_error(req.get("id"), -32003,
-                              f"this host does not serve MCP for {slug}")
+        if refused:
+            return _rpc_error(req.get("id"), -32003, refused)
         try:
             return await asyncio.wait_for(_answer(profile, req), CALL_TIMEOUT_S)
         except asyncio.TimeoutError:
@@ -175,7 +190,6 @@ async def handle(envelope: dict, ws, slug: str) -> None:
     else:
         response = await one(payload)
 
-    frm = envelope.get("from") or {}
     reply = {
         "v": 1,
         "type": "mcp_response",
@@ -192,7 +206,7 @@ async def handle(envelope: dict, ws, slug: str) -> None:
         log.warning("mcp_bridge_send_failed", slug=slug, error=str(e)[:120])
         return
     method = payload.get("method") if isinstance(payload, dict) else "batch"
-    log.info("mcp_bridge_answered", slug=slug, profile=profile, method=method,
+    log.info("mcp_bridge_answered", slug=slug, profile=profile, service=service, method=method,
              tool=(payload.get("params") or {}).get("name") if isinstance(payload, dict) else None,
              ms=int((time.monotonic() - started) * 1000),
              error=(response or {}).get("error", {}).get("message") if isinstance(response, dict) else None)
