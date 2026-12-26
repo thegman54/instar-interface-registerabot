@@ -33,6 +33,7 @@ from .turntaking.config import ConfigCache as TurnConfigCache
 from .turntaking.detector import TurnDetector
 from .turntaking.session import SessionRegistry as TurnSessionRegistry, TurnSession
 from .cues import CueLibrary, class_for_tool
+from . import mcp_bridge
 
 
 # =============================================================================
@@ -2510,6 +2511,14 @@ class HostConnection:
                 return
             task = asyncio.create_task(handle_message(data, ws, slug))
             task.add_done_callback(_log_task_exception)
+        elif mtype == 'mcp_request':
+            # An outside MCP client (ChatGPT) calling tools through the relay's /mcp/<slug>.
+            # Answered by src/mcp_bridge.py as the profile configured for this slug, or
+            # refused if none is. Its own task: a tool call can take a minute.
+            mcp_slug = (data.get('to') or {}).get('slug')
+            if mcp_slug:
+                task = asyncio.create_task(mcp_bridge.handle(data, ws, mcp_slug))
+                task.add_done_callback(_log_task_exception)
         elif mtype == 'ui_event':
             ev_slug = (data.get('to') or {}).get('slug') or slug
             if ev_slug:
@@ -2802,6 +2811,10 @@ class ConnectionManager:
                         msg_type = data.get('type', '')
                         if msg_type == 'chat_request':
                             task = asyncio.create_task(handle_message(data, ws, conn.slug))
+                            task.add_done_callback(_log_task_exception)
+                        elif msg_type == 'mcp_request':
+                            task = asyncio.create_task(
+                                mcp_bridge.handle(data, ws, conn.slug))
                             task.add_done_callback(_log_task_exception)
                         elif msg_type in ('stt_partial', 'stt_final', 'stt_release'):
                             # Speech as it arrives. These are NOT turns — the

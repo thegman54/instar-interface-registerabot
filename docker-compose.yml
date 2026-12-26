@@ -21,6 +21,11 @@ services:
       - REGISTERABOT_RELAY_URL=${REGISTERABOT_RELAY_URL:-wss://relay.registerabot.com}
       - GATEKEEPER_URL=${GATEKEEPER_URL:-http://gatekeeper:8080}
       - BOT_SERVICE_URL=${BOT_SERVICE_URL:-http://bot:8080}
+      # MCP over the relay (src/mcp_bridge.py): which profile answers an outside MCP client
+      # on each relay slug. Unlisted slugs refuse. ChatGPT reaches /mcp/seven/<alias> but runs
+      # as the house-only chatgpt profile, never as Seven, whose belt can drive the Mac.
+      - MCP_SLUG_PROFILES=${MCP_SLUG_PROFILES:-seven=chatgpt}
+      - MCP_SERVER_URL=${MCP_SERVER_URL:-http://mcp-server:8085}
       # Live TTS of each tool step. BACK OFF, and this time for a measured reason rather
       # than an assumed one. Turned on 2026-10-16 and listened to: it fired four times in
       # six seconds, spoke her `why` verbatim ("Alex asked to search captain's logs for
